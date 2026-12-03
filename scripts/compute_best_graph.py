@@ -1,157 +1,162 @@
+import os
+import time
 import numpy as np
 import pandas as pd
-import os
-
 
 BINARY_CSV_PATH = "influence/binary_influence_matrix.csv"
-OUTPUT_CLUSTERS_CSV_PATH = "config/groupings/agent_clusters.csv"
+OUTPUT_DIR = "config/groupings/full_start"
 
-ALPHA = 0.5   # Waga nagrody za interakcje WEWNĄTRZ zbioru T
-BETA = 0.5    # Waga kary za interakcje ZEWNĘTRZNE (między T a resztą świata)
-MAX_K = 50    # Maksymalny rozmiar zbioru T (wpisz 1035 lub None, aby wyłączyć limit)
+# Rozmiary klastra T zbierane w jednym przebiegu (muszą być posortowane rosnąco)
+K_TARGETS = [50, 100, 400]
+
+# 9 unikalnych par (alpha, beta) — bez duplikatu (1.0, 1.0)
+ALPHA_BETA_PAIRS = [
+    (1.0, 0.05),
+    (1.0, 0.20),
+    (1.0, 0.50),
+    (1.0, 0.70),
+    (1.0, 1.00),
+    (0.05, 1.0),
+    (0.20, 1.0),
+    (0.50, 1.0),
+    (0.70, 1.0),
+]
 
 
 def calculate_objective_score(binary_matrix: np.ndarray, in_cluster_mask: np.ndarray, alpha: float, beta: float):
     """Oblicza dokładną wartość funkcji celu J(T) = alpha * Int_wew - beta * Int_zew."""
     outside_cluster_mask = ~in_cluster_mask
-
-    # Suma jedynek wewnątrz klastra T (i należy do T oraz j należy do T)
-    internal_interactions = binary_matrix[np.ix_(in_cluster_mask, in_cluster_mask)].sum()
-
-    # Suma jedynek wychodzących poza klaster T (i należy do T, k NIE należy do T)
-    external_interactions = binary_matrix[np.ix_(in_cluster_mask, outside_cluster_mask)].sum()
-
-    score = (alpha * internal_interactions) - (beta * external_interactions)
-    return score, int(internal_interactions), int(external_interactions)
+    internal = int(binary_matrix[np.ix_(in_cluster_mask, in_cluster_mask)].sum())
+    external = int(binary_matrix[np.ix_(in_cluster_mask, outside_cluster_mask)].sum())
+    score = (alpha * internal) - (beta * external)
+    return score, internal, external
 
 
-def find_optimal_subgraph_T(binary_matrix: np.ndarray, alpha: float, beta: float, max_k: int = None, num_starts: int = 50):
-    """Buduje gęsty podgraf T, testując wielokrotny start z najbardziej konfliktowych węzłów."""
+def get_svd_ordered_seeds(binary_matrix: np.ndarray) -> np.ndarray:
+    """Zwraca WSZYSTKICH agentów posortowanych malejąco wg centralności z macierzy V (SVD z B + B^T)."""
+    symmetric_M = (binary_matrix + binary_matrix.T).astype(np.float64)
+    _, _, Vt = np.linalg.svd(symmetric_M, full_matrices=False)
+    return np.argsort(np.abs(Vt[0]))[::-1]
+
+
+def find_optimal_subgraphs_all_seeds(
+    binary_matrix: np.ndarray,
+    alpha: float,
+    beta: float,
+    k_targets: list[int],
+    ordered_seeds: np.ndarray,
+):
+    """
+    Uruchamia algorytm zachłanny dla KAŻDEGO agenta z ordered_seeds (1035 startów).
+    W jednym przebiegu do max(k_targets) wyznacza najlepsze maski dla wszystkich K z k_targets.
+    """
     num_agents = binary_matrix.shape[0]
-    if max_k is None or max_k >= num_agents:
-        max_k = num_agents
+    max_k = min(max(k_targets), num_agents)
+    k_targets_set = set(k_targets)
 
-    # Liczymy, ile wzajemnych konfliktów (wartość 2) ma każdy agent
-    mutual_influence = (binary_matrix + binary_matrix.T) == 2
-    mutual_degree_per_agent = mutual_influence.sum(axis=1)
+    # Wstępne sumy i przekątna (szybsza inicjalizacja bez wielokrotnego wycinania macierzy)
+    total_outgoing = binary_matrix.sum(axis=1)
+    diag_vals = np.diag(binary_matrix)
 
-    # Wybieramy N najbardziej konfliktowych agentów jako kandydatów na ziarno startowe
-    candidate_seeds = np.argsort(mutual_degree_per_agent)[::-1][:num_starts]
+    global_best = {
+        k: {"score": -np.inf, "mask": None, "seed_idx": -1, "svd_rank": -1}
+        for k in k_targets
+    }
 
-    total_outgoing_per_agent = binary_matrix.sum(axis=1)
-    global_best_mask = None
-    global_best_score = -np.inf
+    for svd_rank, seed_agent in enumerate(ordered_seeds, start=1):
+        in_cluster = np.zeros(num_agents, dtype=bool)
+        in_cluster[seed_agent] = True
 
-    for seed_agent in candidate_seeds:
-        in_cluster_mask = np.zeros(num_agents, dtype=bool)
-        in_cluster_mask[seed_agent] = True
+        edges_from_T = binary_matrix[seed_agent, :].copy()
+        edges_to_T = binary_matrix[:, seed_agent].copy()
 
-        edges_from_T_to_candidate = binary_matrix[seed_agent, :].copy()
-        edges_from_candidate_to_T = binary_matrix[:, seed_agent].copy()
+        # Krok 1: pojedyncze ziarno
+        init_wew = diag_vals[seed_agent]
+        init_zew = total_outgoing[seed_agent] - init_wew
+        current_score = (alpha * init_wew) - (beta * init_zew)
 
-        current_score, _, _ = calculate_objective_score(binary_matrix, in_cluster_mask, alpha, beta)
-        local_best_mask = in_cluster_mask.copy()
         local_best_score = current_score
+        local_best_mask = in_cluster.copy()
 
         for step in range(2, max_k + 1):
-            delta_internal = edges_from_T_to_candidate + edges_from_candidate_to_T
-            delta_external = -edges_from_T_to_candidate + (total_outgoing_per_agent - edges_from_candidate_to_T)
+            delta_internal = edges_from_T + edges_to_T
+            delta_external = -edges_from_T + (total_outgoing - edges_to_T)
             delta_score = (alpha * delta_internal) - (beta * delta_external)
-            delta_score[in_cluster_mask] = -np.inf
+            delta_score[in_cluster] = -np.inf
 
             best_candidate = int(np.argmax(delta_score))
 
-            if max_k == num_agents and delta_score[best_candidate] <= 0:
-                break
-
-            in_cluster_mask[best_candidate] = True
+            in_cluster[best_candidate] = True
             current_score += delta_score[best_candidate]
-            edges_from_T_to_candidate += binary_matrix[best_candidate, :]
-            edges_from_candidate_to_T += binary_matrix[:, best_candidate]
+            edges_from_T += binary_matrix[best_candidate, :]
+            edges_to_T += binary_matrix[:, best_candidate]
 
             if current_score > local_best_score:
                 local_best_score = current_score
-                local_best_mask = in_cluster_mask.copy()
+                local_best_mask = in_cluster.copy()
 
-        # Sprawdzamy, czy start z tego ziarna dał najlepszy wynik ze wszystkich prób
-        if local_best_score > global_best_score:
-            global_best_score = local_best_score
-            global_best_mask = local_best_mask.copy()
+            # Zapis stanu dla kolejnych progów K (50, 100, 400)
+            if step in k_targets_set and local_best_score > global_best[step]["score"]:
+                global_best[step] = {
+                    "score": local_best_score,
+                    "mask": local_best_mask.copy(),
+                    "seed_idx": int(seed_agent),
+                    "svd_rank": svd_rank,
+                }
 
-    return global_best_mask
+    return global_best
 
 
 if __name__ == "__main__":
-
-    # 1. Wczytanie macierzy binarnej
     df_binary = pd.read_csv(BINARY_CSV_PATH, index_col=0)
     agent_ids = df_binary.index.astype(int).values
     B_matrix = df_binary.values
 
-    # 2. Uruchomienie algorytmu szukającego zbioru T
+    # Wszystkie 1035 indeksów w kolejności rankingu SVD
+    all_svd_seeds = get_svd_ordered_seeds(B_matrix)
+    print(f"Start pełnego Multi-Startu dla {len(all_svd_seeds)} ziaren z macierzy V...\n")
 
-    GRID_PARAMS = [
-    # (alpha, beta, max_k)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    summary_rows = []
+    t_total = time.perf_counter()
 
-    # ==========================================
-    # CZĘŚĆ 1: Zamrożona ALPHA = 1.0, zmienna BETA
-    # ==========================================
-    (1.0, 0.05, 50),
-    (1.0, 0.20, 50),
-    (1.0, 0.50, 50),
-    (1.0, 0.70, 50),
-    (1.0, 1.0, 50),
-
-    (1.0, 0.05, 100),
-    (1.0, 0.20, 100),
-    (1.0, 0.50, 100),
-    (1.0, 0.70, 100),
-    (1.0, 1.0, 100),
-
-    (1.0, 0.05, 400),
-    (1.0, 0.20, 400),
-    (1.0, 0.50, 400),
-    (1.0, 0.70, 400),
-    (1.0, 1.0, 400),
-
-    (1.0, 0.05, 1035),
-    (1.0, 0.20, 1035),
-    (1.0, 0.50, 1035),
-    (1.0, 0.70, 1035),
-    (1.0, 1.0, 1035),
-
-    # ==========================================
-    # CZĘŚĆ 2: Zamrożona BETA = 1.0, zmienna ALPHA
-    # (pominięto 1.0, 1.0, aby nie dublować plików z Części 1)
-    # ==========================================
-    (0.05, 1.0, 50),
-    (0.20, 1.0, 50),
-    (0.50, 1.0, 50),
-    (0.70, 1.0, 50),
-
-    (0.05, 1.0, 100),
-    (0.20, 1.0, 100),
-    (0.50, 1.0, 100),
-    (0.70, 1.0, 100),
-
-    (0.05, 1.0, 400),
-    (0.20, 1.0, 400),
-    (0.50, 1.0, 400),
-    (0.70, 1.0, 400),
-
-    (0.05, 1.0, 1035),
-    (0.20, 1.0, 1035),
-    (0.50, 1.0, 1035),
-    (0.70, 1.0, 1035),
-]
-
-    os.makedirs("config/groupings/grid", exist_ok=True)
-    for alpha, beta, max_k in GRID_PARAMS:
-        mask = find_optimal_subgraph_T(B_matrix, alpha=alpha, beta=beta, max_k=max_k)
-        score, w, z = calculate_objective_score(B_matrix, mask, alpha, beta)
-        
-        fname = f"ingolstadt_custom2_a{alpha}_b{beta}_k{max_k}.csv"
-        pd.DataFrame({"agent_id": agent_ids, "cluster": mask.astype(int)}).to_csv(
-            f"config/groupings/grid/{fname}", index=False
+    for alpha, beta in ALPHA_BETA_PAIRS:
+        t0 = time.perf_counter()
+        results_by_k = find_optimal_subgraphs_all_seeds(
+            B_matrix, alpha=alpha, beta=beta, k_targets=K_TARGETS, ordered_seeds=all_svd_seeds
         )
-        print(f"{fname} -> |T|={mask.sum()}, Wew={w}, Zew={z}, J(T)={score:.2f}")
+        elapsed = time.perf_counter() - t0
+
+        for k in K_TARGETS:
+            res = results_by_k[k]
+            mask = res["mask"]
+            score, w, z = calculate_objective_score(B_matrix, mask, alpha, beta)
+            win_id = int(agent_ids[res["seed_idx"]])
+
+            fname = f"ingolstadt_custom2_full_a{alpha}_b{beta}_k{k}.csv"
+            pd.DataFrame({"agent_id": agent_ids, "cluster": mask.astype(int)}).to_csv(
+                os.path.join(OUTPUT_DIR, fname), index=False
+            )
+
+            summary_rows.append({
+                "file": fname,
+                "alpha": alpha,
+                "beta": beta,
+                "max_k": k,
+                "T_size": int(mask.sum()),
+                "Wew": w,
+                "Zew": z,
+                "J_T": round(score, 2),
+                "win_seed_id": win_id,
+                "win_svd_rank": res["svd_rank"],
+            })
+            print(
+                f"{fname:44s} | |T|={mask.sum():3d} | Wew={w:5d} | Zew={z:5d} | "
+                f"J(T)={score:8.2f} | win_SVD_rank=#{res['svd_rank']:4d} (ID={win_id})"
+            )
+        print(f"  [Para a={alpha}, b={beta} policzona w {elapsed:.1f}s]\n")
+
+    # Zapis zbiorczej tabeli podsumowującej
+    summary_df = pd.DataFrame(summary_rows)
+    summary_df.to_csv(os.path.join(OUTPUT_DIR, "_summary_full_start.csv"), index=False)
+    print(f"Zakończono w {time.perf_counter() - t_total:.1f}s. Tabela zapisana w {OUTPUT_DIR}/_summary_full_start.csv")
